@@ -524,7 +524,7 @@ void PairRuNNer::compute(int eflag, int vflag)
     
       if (rank == 0)
         runner_interface_reinitialize_electrostatics(
-	    handle,
+            handle,
             &runner_natoms,
             runner_xyz_global.data(),
             runner_z_global.data());
