@@ -310,8 +310,10 @@ void PairRuNNer::compute(int eflag, int vflag)
     if (map[itype] == 0) has_dummy_mapping = true;
   }
   
-  if (runner_nlocal == 0) error->all(FLERR, "No real atoms were provided to RuNNer");
-  if (has_dummy_mapping && (nnp_generation != 2 && nnp_generation != 4)) error->all(FLERR, "Dummy atoms currently support only 2G and 4G");
+  int runner_nlocal_sum = 0;
+  MPI_Allreduce(&runner_nlocal, &runner_nlocal_sum, 1, MPI_INT, MPI_SUM, world);
+  if (runner_nlocal_sum == 0) error->all(FLERR, "No real atoms were provided to RuNNer");
+  if (has_dummy_mapping && (nnp_generation < 2 || nnp_generation > 4)) error->all(FLERR, "Dummy atoms currently support only 2G, 3G and 4G");
   if (has_dummy_mapping && (lhirshfeld_vdw || ltwo_body)) error->all(FLERR, "Dummy atoms currently do not support vdW or two_body");
 
   std::vector<double> committee_energy(num_committee_members, 0.0);
@@ -382,8 +384,7 @@ void PairRuNNer::compute(int eflag, int vflag)
   int runner_inum = static_cast<int>(runner_ilist.size());
   int runner_num_neigh_sum = static_cast<int>(runner_jlist.size());
   
-  if (runner_inum != runner_nlocal) error->all(FLERR, "Filtered RuNNer neighbor list does not contain every real local atom");
-
+  if (runner_inum != runner_nlocal) error->one(FLERR, "Filtered RuNNer neighbor list does not contain every real local atom");
 
   // get lattice parameters
   lattice[0] = domain->xprd;
@@ -496,8 +497,8 @@ void PairRuNNer::compute(int eflag, int vflag)
     std::vector<int> runner_global_tags;
     std::vector<double> runner_xyz_global;
     std::vector<int> runner_z_global;
-    
-    if (nnp_generation == 4) {
+
+    if (nnp_generation >= 3) {
       if (rank == 0) {
         runner_global_tags.clear();
     
@@ -529,104 +530,7 @@ void PairRuNNer::compute(int eflag, int vflag)
             runner_xyz_global.data(),
             runner_z_global.data());
     
-    } else {
-      if (rank == 0)
-        runner_interface_reinitialize_electrostatics(
-            handle, &natoms, xyz_global.data(), z_global.data());
     }
-
-    if (nnp_generation == 3) {
-
-      for (int i = 0; i < num_committee_members; i++) {
-
-        int icomm_fortran = i + 1;
-
-        // Collect the charge predicted by the committee members into one global array.
-        std::vector<double> q_global(natoms, 0.0);
-
-        pack_atomic_property(rank, size, natoms, inum, ilist, tag,
-                             &committee_atomic_charge[nmax * i], q_global.data());
-
-        // long-range electrostatics variables
-        double runner_elec_energy = 0.0;
-        std::vector<double> elec_force_global(natoms * 3, 0.0);
-        std::vector<double> de_dq_global(natoms, 0.0);
-        double runner_elec_d_energy_d_strain[9] = {0.0};
-
-        if (rank == 0) {
-          // Calculate long-range electrostatics on root using the global structure.
-          runner_interface_evaluate_electrostatics_3g_part_1(handle, 
-              &natoms, xyz_global.data(), &total_charge, lattice, &lperiodic, q_global.data(),
-              &runner_elec_energy, elec_force_global.data(), de_dq_global.data(),
-              runner_elec_d_energy_d_strain);
-        }
-
-        MPI_Barrier(world);
-
-        // Broadcast and unpack electrostatic results back to each local process.
-        unpack_local_atomic_properties(rank, size, natoms, inum, ilist, tag, 1, q_global.data(),
-                                       atomic_charge);
-        for (ii = 0; ii < nmax; ii++) committee_atomic_charge[nmax * i + ii] = atomic_charge[ii];
-
-        memset(de_dq, 0, nall * (sizeof *de_dq));
-        unpack_local_atomic_properties(rank, size, natoms, inum, ilist, tag, 1, de_dq_global.data(),
-                                       de_dq);
-
-        std::vector<double> runner_elec_forces(nall * 3, 0.0);
-        unpack_local_atomic_properties(rank, size, natoms, inum, ilist, tag, 3,
-                                       elec_force_global.data(), runner_elec_forces.data());
-
-        // Communicate scaled atomic charges from local atoms to ghost
-        // atoms for screening calculation.
-        commstyle = COMM_AT_CHARGE;
-        comm->forward_comm(this);
-
-        double screening_energy = 0.0;
-        std::vector<double> screening_forces(nall * 3, 0.0);
-        memset(screening_de_dq, 0, nall * (sizeof *screening_de_dq));
-        double screening_d_energy_d_strain[9] = {0.0};
-
-        // Apply screening
-        runner_interface_calc_screening(handle, &nlocal, &nghost, atomic_charge, &screening_energy,
-                                        screening_forces.data(), screening_de_dq,
-                                        screening_d_energy_d_strain);
-
-        // Communicate screening de_dq from ghost atoms to local atoms
-        commstyle = COMM_SCREENING_DEDQ;
-        comm->reverse_comm(this);
-
-        // Determine sum of de_dq of local atoms across all procs.
-        double de_dq_sum_local = 0.0;
-        for (j = 0; j < inum; j++) {
-          ii = ilist[j];
-          de_dq[ii] -= screening_de_dq[ii];
-          de_dq_sum_local += de_dq[ii];
-        }
-        double de_dq_sum_global = 0.0;
-        MPI_Allreduce(&de_dq_sum_local, &de_dq_sum_global, 1, MPI_DOUBLE, MPI_SUM, world);
-
-        runner_interface_evaluate_electrostatics_3g_part_2(handle, 
-            &nlocal, &nghost, &natoms, icomm_fortran, &runner_elec_energy,
-            runner_elec_forces.data(), de_dq, &de_dq_sum_global, runner_elec_d_energy_d_strain);
-
-        // Add electrostatic interactions to short-range results
-        committee_energy[i] += runner_elec_energy - screening_energy;
-
-        for (ii = 0; ii < nall * 3; ii++)
-          committee_force[nall * 3 * i + ii] += runner_elec_forces[ii] - screening_forces[ii];
-
-        for (ii = 0; ii < 9; ii++)
-          committee_d_energy_d_strain[i * 9 + ii] +=
-              runner_elec_d_energy_d_strain[ii] - screening_d_energy_d_strain[ii];
-      }
-
-    } else if (nnp_generation == 4) {
-
-      // The LAMMPS atom arrays may contain dummy atoms (map[type] == 0),
-      // whereas all RuNNer-side arrays are compact and contain only real atoms.
-      // committee_atomic_charge keeps the Fortran-required nmax committee stride;
-      // forces and dE/dq use runner_nall = runner_nlocal + runner_nghost.
-
       auto pack_runner_scalar = [&](const double *runner_property,
                                     std::vector<double> &global_property) {
         std::vector<double> local_property(natoms, 0.0);
@@ -641,6 +545,121 @@ void PairRuNNer::compute(int eflag, int vflag)
         MPI_Reduce(local_property.data(), global_property.data(),
                    natoms, MPI_DOUBLE, MPI_SUM, 0, world);
       };
+    if (nnp_generation == 3) {
+
+      for (int i = 0; i < num_committee_members; i++) {
+
+        int icomm_fortran = i + 1;
+
+        // Collect the charge predicted by the committee members into one global array.
+        std::vector<double> q_global(natoms, 0.0);
+
+        pack_runner_scalar(&committee_atomic_charge[nmax * i], q_global);
+
+        // long-range electrostatics variables
+        double runner_elec_energy = 0.0;
+        std::vector<double> elec_force_global(natoms * 3, 0.0);
+        std::vector<double> de_dq_global(natoms, 0.0);
+        double runner_elec_d_energy_d_strain[9] = {0.0};
+        std::vector<double> runner_q_global(runner_natoms, 0.0);
+        std::vector<double> runner_elec_force_global(runner_natoms * 3, 0.0);
+        std::vector<double> runner_de_dq_global(runner_natoms, 0.0);
+
+        if (rank == 0) {
+          for (int r = 0; r < runner_natoms; r++) runner_q_global[r] = q_global[runner_global_tags[r]];
+
+          runner_interface_evaluate_electrostatics_3g_part_1(handle,
+              &runner_natoms, runner_xyz_global.data(), &total_charge, lattice, &lperiodic, runner_q_global.data(),
+              &runner_elec_energy, runner_elec_force_global.data(), runner_de_dq_global.data(),
+              runner_elec_d_energy_d_strain);
+
+          std::fill(q_global.begin(), q_global.end(), 0.0);
+          for (int r = 0; r < runner_natoms; r++) {
+            const int g = runner_global_tags[r];
+            q_global[g] = runner_q_global[r];
+            de_dq_global[g] = runner_de_dq_global[r];
+            for (int k = 0; k < 3; k++) elec_force_global[3 * g + k] = runner_elec_force_global[3 * r + k];
+          }
+        }
+
+        MPI_Barrier(world);
+
+        // Broadcast and unpack electrostatic results back to each local process.
+        unpack_local_atomic_properties(rank, size, natoms, inum, ilist, tag, 1, q_global.data(),
+                                       atomic_charge);
+
+        memset(de_dq, 0, nmax * (sizeof *de_dq));
+        unpack_local_atomic_properties(rank, size, natoms, inum, ilist, tag, 1, de_dq_global.data(),
+                                       de_dq);
+
+        std::vector<double> elec_force_lammps(nall * 3, 0.0);
+        unpack_local_atomic_properties(rank, size, natoms, inum, ilist, tag, 3,
+                                       elec_force_global.data(), elec_force_lammps.data());
+        std::vector<double> runner_elec_forces(runner_nall * 3, 0.0);
+        for (int ri = 0; ri < runner_nall; ri++)
+          for (int k = 0; k < 3; k++)
+            runner_elec_forces[3 * ri + k] = elec_force_lammps[3 * runner_to_lammps[ri] + k];
+
+        // Communicate scaled atomic charges from local atoms to ghost
+        // atoms for screening calculation.
+        commstyle = COMM_AT_CHARGE;
+        comm->forward_comm(this);
+
+        for (int ri = 0; ri < runner_nall; ri++)
+          committee_atomic_charge[nmax * i + ri] = atomic_charge[runner_to_lammps[ri]];
+
+        double screening_energy = 0.0;
+        std::vector<double> runner_screening_forces(runner_nall * 3, 0.0);
+        std::vector<double> runner_screening_de_dq(runner_nall, 0.0);
+        double screening_d_energy_d_strain[9] = {0.0};
+
+        // Apply screening
+        runner_interface_calc_screening(handle, &runner_nlocal, &runner_nghost,
+                                        &committee_atomic_charge[nmax * i], &screening_energy,
+                                        runner_screening_forces.data(), runner_screening_de_dq.data(),
+                                        screening_d_energy_d_strain);
+
+        memset(screening_de_dq, 0, nmax * sizeof(*screening_de_dq));
+        for (int ri = 0; ri < runner_nall; ri++)
+          screening_de_dq[runner_to_lammps[ri]] = runner_screening_de_dq[ri];
+
+        // Communicate screening de_dq from ghost atoms to local atoms
+        commstyle = COMM_SCREENING_DEDQ;
+        comm->reverse_comm(this);
+
+        // Determine sum of de_dq of local atoms across all procs.
+        std::vector<double> runner_de_dq(runner_nall, 0.0);
+        double de_dq_sum_local = 0.0;
+        for (int ri = 0; ri < runner_nlocal; ri++) {
+          const int li = runner_to_lammps[ri];
+          runner_de_dq[ri] = de_dq[li] - screening_de_dq[li];
+          de_dq_sum_local += runner_de_dq[ri];
+        }
+        double de_dq_sum_global = 0.0;
+        MPI_Allreduce(&de_dq_sum_local, &de_dq_sum_global, 1, MPI_DOUBLE, MPI_SUM, world);
+
+        runner_interface_evaluate_electrostatics_3g_part_2(handle, 
+            &runner_nlocal, &runner_nghost, &runner_natoms, icomm_fortran, &runner_elec_energy,
+            runner_elec_forces.data(), runner_de_dq.data(), &de_dq_sum_global, runner_elec_d_energy_d_strain);
+
+        // Add electrostatic interactions to short-range results
+        committee_energy[i] += runner_elec_energy - screening_energy;
+
+        for (ii = 0; ii < runner_nall * 3; ii++)
+          committee_force[i * runner_nall * 3 + ii] += runner_elec_forces[ii] - runner_screening_forces[ii];
+
+        for (ii = 0; ii < 9; ii++)
+          committee_d_energy_d_strain[i * 9 + ii] +=
+              runner_elec_d_energy_d_strain[ii] - screening_d_energy_d_strain[ii];
+      }
+
+    } else if (nnp_generation == 4) {
+
+      // The LAMMPS atom arrays may contain dummy atoms (map[type] == 0),
+      // whereas all RuNNer-side arrays are compact and contain only real atoms.
+      // committee_atomic_charge keeps the Fortran-required nmax committee stride;
+      // forces and dE/dq use runner_nall = runner_nlocal + runner_nghost.
+
 
       // ------------------------------------------------------------
       // Part 1: member-specific chi/J -> QEq charges.
