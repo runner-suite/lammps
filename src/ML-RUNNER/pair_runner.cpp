@@ -301,10 +301,6 @@ void PairRuNNer::compute(int eflag, int vflag)
   
   int runner_nall = static_cast<int>(runner_to_lammps.size());
   int runner_nghost = runner_nall - runner_nlocal;
-  //bool has_dummy = runner_nall != nall;
-  //
-  //if (runner_nlocal == 0) error->all(FLERR, "No real atoms were provided to RuNNer");
-  //if (has_dummy && (nnp_generation != 2 || lhirshfeld_vdw || ltwo_body || lwrite_f_comm || lwrite_q_comm)) error->all(FLERR, "Dummy RuNNer atoms currently support only plain 2G models without f_comm or q_comm");
   bool has_dummy_mapping = false;
   for (int itype = 1; itype <= atom->ntypes; itype++) {
     if (map[itype] == 0) has_dummy_mapping = true;
@@ -313,8 +309,7 @@ void PairRuNNer::compute(int eflag, int vflag)
   int runner_nlocal_sum = 0;
   MPI_Allreduce(&runner_nlocal, &runner_nlocal_sum, 1, MPI_INT, MPI_SUM, world);
   if (runner_nlocal_sum == 0) error->all(FLERR, "No real atoms were provided to RuNNer");
-  if (has_dummy_mapping && (nnp_generation < 2 || nnp_generation > 4)) error->all(FLERR, "Dummy atoms currently support only 2G, 3G and 4G");
-  if (has_dummy_mapping && lhirshfeld_vdw) error->all(FLERR, "Dummy atoms currently do not support vdW");
+    if (has_dummy_mapping && (nnp_generation < 2 || nnp_generation > 4)) error->all(FLERR, "Dummy atoms are only supported for 2G, 3G and 4G models");
 
   std::vector<double> committee_energy(num_committee_members, 0.0);
   std::vector<double> committee_force(runner_nall * 3 * num_committee_members, 0.0);
@@ -432,26 +427,32 @@ void PairRuNNer::compute(int eflag, int vflag)
       int icomm_fortran = i + 1;
 
       double vdw_energy = 0.0;
-      std::vector<double> vdw_forces(nall * 3, 0.0);
+      std::vector<double> vdw_forces(runner_nall * 3, 0.0);
       double vdw_d_energy_d_strain[9] = {0.0};
 
-      for (int ii = 0; ii < nmax; ii++)
-        hirshfeld_volume[ii] = committee_hirshfeld_volume[nmax * i + ii];
+      memset(hirshfeld_volume, 0, nmax * sizeof(*hirshfeld_volume));
+      for (int ri = 0; ri < runner_nlocal; ri++)
+        hirshfeld_volume[runner_to_lammps[ri]] = committee_hirshfeld_volume[nmax * i + ri];
 
       // Communicate Hirshfeld volumes from local atoms to ghost atoms.
       commstyle = COMM_HIRSH_VOLUME;
       comm->forward_comm(this);
 
+      // Compact the volumes (real local and ghost atoms) for RuNNer.
+      std::vector<double> runner_hirshfeld_volume(nmax, 0.0);
+      for (int ri = 0; ri < runner_nall; ri++)
+        runner_hirshfeld_volume[ri] = hirshfeld_volume[runner_to_lammps[ri]];
+
       // Calculate dispersion energies and forces using Hirshfeld volumes
       // and volume gradients (stored on runner side)
-      runner_interface_hirshfeld_vdw(handle, &nlocal, &nghost, &inum, ilist, icomm_fortran,
-                                     hirshfeld_volume, &vdw_energy, vdw_forces.data(),
+      runner_interface_hirshfeld_vdw(handle, &runner_nlocal, &runner_nghost, &runner_inum, runner_ilist.data(),
+                                     icomm_fortran, runner_hirshfeld_volume.data(), &vdw_energy, vdw_forces.data(),
                                      vdw_d_energy_d_strain);
 
       // Add vdw interactions to short-range results
       committee_energy[i] += vdw_energy;
 
-      for (ii = 0; ii < nall * 3; ii++) committee_force[nall * 3 * i + ii] += vdw_forces[ii];
+      for (ii = 0; ii < runner_nall * 3; ii++) committee_force[runner_nall * 3 * i + ii] += vdw_forces[ii];
 
       for (ii = 0; ii < 9; ii++)
         committee_d_energy_d_strain[i * 9 + ii] += vdw_d_energy_d_strain[ii];
