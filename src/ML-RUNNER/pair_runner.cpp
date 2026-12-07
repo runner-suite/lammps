@@ -314,7 +314,7 @@ void PairRuNNer::compute(int eflag, int vflag)
   MPI_Allreduce(&runner_nlocal, &runner_nlocal_sum, 1, MPI_INT, MPI_SUM, world);
   if (runner_nlocal_sum == 0) error->all(FLERR, "No real atoms were provided to RuNNer");
   if (has_dummy_mapping && (nnp_generation < 2 || nnp_generation > 4)) error->all(FLERR, "Dummy atoms currently support only 2G, 3G and 4G");
-  if (has_dummy_mapping && (lhirshfeld_vdw || ltwo_body)) error->all(FLERR, "Dummy atoms currently do not support vdW or two_body");
+  if (has_dummy_mapping && lhirshfeld_vdw) error->all(FLERR, "Dummy atoms currently do not support vdW");
 
   std::vector<double> committee_energy(num_committee_members, 0.0);
   std::vector<double> committee_force(runner_nall * 3 * num_committee_members, 0.0);
@@ -461,18 +461,18 @@ void PairRuNNer::compute(int eflag, int vflag)
   if (ltwo_body) {
 
     double two_body_energy = 0.0;
-    std::vector<double> two_body_forces(nall * 3, 0.0);
+    std::vector<double> two_body_forces(runner_nall * 3, 0.0);
     double two_body_d_energy_d_strain[9] = {0.0};
 
     // Calculate two-body energies and forces
-    runner_interface_two_body(handle, &nlocal, &nghost, &two_body_energy, two_body_forces.data(),
+    runner_interface_two_body(handle, &runner_nlocal, &runner_nghost, &two_body_energy, two_body_forces.data(),
                               two_body_d_energy_d_strain);
 
     for (int i = 0; i < num_committee_members; i++) {
       // Add two-body interactions to short-range results
       committee_energy[i] += two_body_energy;
 
-      for (ii = 0; ii < nall * 3; ii++) committee_force[nall * 3 * i + ii] += two_body_forces[ii];
+      for (ii = 0; ii < runner_nall * 3; ii++) committee_force[runner_nall * 3 * i + ii] += two_body_forces[ii];
 
       for (ii = 0; ii < 9; ii++)
         committee_d_energy_d_strain[i * 9 + ii] += two_body_d_energy_d_strain[ii];
