@@ -742,10 +742,10 @@ void PairRuNNer::compute(int eflag, int vflag)
   }
 
   // In case of 2G HDNNP, virial could be calculated via F dot r.
-  if (vflag_fdotr) virial_fdotr_compute();
+  if (vflag_fdotr || (nnp_generation == 2 && vflag_global)) virial_fdotr_compute();
 
   // Virial is -1.0 * d_energy_d_strain
-  if (vflag_global) {
+  if (vflag_global && nnp_generation > 2) {
     memset(virial, 0, 6 * (sizeof *virial));
     for (i = 0; i < num_committee_members; i++) {
       virial[0] -= committee_d_energy_d_strain[0 + 9 * i] / cfenergy / num_committee_members;
